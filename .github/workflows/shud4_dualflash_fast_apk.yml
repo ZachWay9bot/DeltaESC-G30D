@@ -34,6 +34,9 @@ jobs:
           echo "Using $BT"
           cp "$BT/lib/apksigner.jar" ./apksigner.jar
           cp "$BT/zipalign" ./zipalign
+          LIBCPP="$(find "$ANDROID_HOME" -type f -name 'libc++.so' | head -n 1)"
+          test -n "$LIBCPP"
+          cp "$LIBCPP" ./libc++.so
           chmod +x ./zipalign
       - uses: actions/upload-artifact@v4
         with:
@@ -41,4 +44,5 @@ jobs:
           path: |
             apksigner.jar
             zipalign
+            libc++.so
           if-no-files-found: error
