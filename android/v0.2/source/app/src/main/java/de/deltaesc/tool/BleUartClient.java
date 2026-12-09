@@ -12,61 +12,131 @@ import android.os.ParcelUuid;
 import java.io.ByteArrayOutputStream;
 import java.util.*;
 
+/** NinebotCrypto over Nordic-UART with adaptive fast transport. IAP ACKs remain one-per-128-byte block. */
 final class BleUartClient {
     interface Listener {
-        void onLog(String s); void onDevice(BluetoothDevice device,int rssi);
-        void onConnection(boolean connected,String label); void onReady(boolean ready);
-        void onBytes(byte[] data);
+        void onLog(String s);
+        void onDevice(BluetoothDevice device,int rssi);
+        void onConnection(boolean connected,String label);
+        void onReady(boolean ready);
+        void onFrame(NinebotProtocol.Frame frame);
+        void onTransport(String label,int mtu,boolean noResponseFallback);
+        void onTransportError(String message);
     }
+
     static final UUID NUS_SERVICE=UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
     static final UUID NUS_RX=UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
     static final UUID NUS_TX=UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
     static final UUID CCCD=UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-    private final Activity activity; private final Listener listener; private final Handler main=new Handler(Looper.getMainLooper());
-    private final BluetoothAdapter adapter; private BluetoothLeScanner scanner; private BluetoothGatt gatt;
-    private BluetoothGattCharacteristic rx,tx; private boolean scanning,nusReady,ready,txBusy;
-    private final Map<String,BluetoothDevice> seen=new LinkedHashMap<>(); private final ArrayDeque<byte[]> txQueue=new ArrayDeque<>();
-    private NinebotCrypto crypto; private final EncStreamParser encParser=new EncStreamParser();
-    private byte[] pairSerial; private int hsStage,hsTries,badMic; private String cryptoName="";
+    private final Activity activity;private final Listener listener;private final Handler main=new Handler(Looper.getMainLooper());
+    private final BluetoothAdapter adapter;private BluetoothLeScanner scanner;private BluetoothGatt gatt;private BluetoothDevice lastDevice;
+    private BluetoothGattCharacteristic rx,tx;private boolean scanning,nusReady,ready,servicesStarted;
+    private final Map<String,BluetoothDevice> seen=new LinkedHashMap<>();
+    private NinebotCrypto crypto;private final EncStreamParser encParser=new EncStreamParser();
+    private byte[] pairSerial;private int hsStage,hsTries,badMic;private String cryptoName="";
+    private int mtu=23,maxAtt=20;private boolean noResponseSupported;private boolean connected;
 
-    BleUartClient(Activity a,Listener l){activity=a;listener=l;BluetoothManager bm=(BluetoothManager)a.getSystemService(Context.BLUETOOTH_SERVICE);adapter=bm!=null?bm.getAdapter():null;}
-    boolean bluetoothAvailable(){return adapter!=null;} boolean bluetoothEnabled(){return adapter!=null&&adapter.isEnabled();} boolean isReady(){return ready;}
-    static String[] runtimePermissions(){if(Build.VERSION.SDK_INT>=31)return new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT};return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};}
+    private static final class LogicalTx {
+        final byte[] data;final Runnable done;int offset;int pendingLen;boolean pendingDefault;int startRetries;
+        LogicalTx(byte[] data,Runnable done){this.data=data;this.done=done;}
+    }
+    private final ArrayDeque<LogicalTx> txQueue=new ArrayDeque<>();private LogicalTx currentTx;
+    private final Runnable noRespDrain=this::drainQueue;
+
+    BleUartClient(Activity a,Listener l){
+        activity=a;listener=l;BluetoothManager bm=(BluetoothManager)a.getSystemService(Context.BLUETOOTH_SERVICE);adapter=bm!=null?bm.getAdapter():null;
+    }
+    boolean bluetoothAvailable(){return adapter!=null;}
+    boolean bluetoothEnabled(){return adapter!=null&&adapter.isEnabled();}
+    boolean isReady(){return ready;}
+    boolean isConnected(){return connected;}
+    int mtu(){return mtu;}
+    int maxAttPayload(){return maxAtt;}
+    BluetoothDevice lastDevice(){return lastDevice;}
+
+    static String[] runtimePermissions(){
+        if(Build.VERSION.SDK_INT>=31)return new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT};
+        return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+    }
     boolean permissionsGranted(){for(String p:runtimePermissions())if(activity.checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
 
-    @SuppressLint("MissingPermission") void startScan(){if(!permissionsGranted()||adapter==null||!adapter.isEnabled())return;stopScan();seen.clear();scanner=adapter.getBluetoothLeScanner();if(scanner==null)return;scanning=true;listener.onLog("BLE Scan gestartet");scanner.startScan(scanCallback);main.postDelayed(this::stopScan,12000);}
-    @SuppressLint("MissingPermission") void stopScan(){if(scanning&&scanner!=null&&permissionsGranted())try{scanner.stopScan(scanCallback);}catch(Exception ignored){}scanning=false;}
-    @SuppressLint("MissingPermission") void connect(BluetoothDevice d){
-        stopScan();disconnect();String n=null;try{n=d.getName();}catch(SecurityException ignored){}
-        cryptoName=(n==null||n.isEmpty())?"NBScooter2020":n;crypto=new NinebotCrypto(cryptoName);encParser.reset();pairSerial=null;badMic=0;hsStage=0;hsTries=0;
-        listener.onConnection(false,"Verbinde "+safeName(d));gatt=d.connectGatt(activity,false,callback,BluetoothDevice.TRANSPORT_LE);
+    @SuppressLint("MissingPermission") void startScan(){
+        if(!permissionsGranted()||adapter==null||!adapter.isEnabled())return;stopScan();seen.clear();scanner=adapter.getBluetoothLeScanner();if(scanner==null)return;
+        scanning=true;listener.onLog("BLE Scan gestartet");scanner.startScan(scanCallback);main.postDelayed(this::stopScan,12000);
     }
-    @SuppressLint("MissingPermission") void disconnect(){
-        main.removeCallbacks(handshakeRetry);ready=false;nusReady=false;txBusy=false;hsStage=0;txQueue.clear();listener.onReady(false);
+    @SuppressLint("MissingPermission") void stopScan(){if(scanning&&scanner!=null&&permissionsGranted())try{scanner.stopScan(scanCallback);}catch(Exception ignored){}scanning=false;}
+
+    @SuppressLint("MissingPermission") void connect(BluetoothDevice d){
+        stopScan();closeGatt();lastDevice=d;String n=null;try{n=d.getName();}catch(SecurityException ignored){}
+        cryptoName=(n==null||n.isEmpty())?"NBScooter2020":n;resetProtocol();listener.onConnection(false,"Verbinde "+safeName(d));
+        gatt=d.connectGatt(activity,false,callback,BluetoothDevice.TRANSPORT_LE);
+    }
+    @SuppressLint("MissingPermission") void reconnectLast(){if(lastDevice!=null)connect(lastDevice);}
+    @SuppressLint("MissingPermission") void disconnect(){closeGatt();listener.onConnection(false,"Getrennt");}
+    @SuppressLint("MissingPermission") private void closeGatt(){
+        main.removeCallbacks(handshakeRetry);main.removeCallbacks(noRespDrain);ready=false;nusReady=false;connected=false;servicesStarted=false;clearTx();listener.onReady(false);
         if(gatt!=null){try{gatt.disconnect();}catch(Exception ignored){}try{gatt.close();}catch(Exception ignored){}}gatt=null;rx=null;tx=null;
     }
+    private void resetProtocol(){
+        main.removeCallbacks(handshakeRetry);crypto=new NinebotCrypto(cryptoName);encParser.reset();pairSerial=null;badMic=0;hsStage=0;hsTries=0;ready=false;nusReady=false;servicesStarted=false;mtu=23;maxAtt=20;noResponseSupported=false;clearTx();
+    }
+    private synchronized void clearTx(){txQueue.clear();currentTx=null;}
 
-    synchronized boolean write(byte[] plain){
+    /** Send an authenticated frame. Only READ, IAP, and the stock driver's lock register are accepted. */
+    synchronized boolean send(byte[] plain,Runnable onSent){
         if(!ready||crypto==null||!NinebotProtocol.valid(plain))return false;
-        if(NinebotProtocol.isEscWrite(plain)){listener.onLog("BLOCK WRITE: v0.2 ist absichtlich READ-ONLY");return false;}
-        try{return queueEncrypted(crypto.encrypt(plain));}catch(Exception e){listener.onLog("Crypto TX Fehler: "+e.getMessage());return false;}
+        int cmd=plain[5]&255;
+        boolean allowed=cmd==NinebotProtocol.READ||NinebotProtocol.isIap(plain)||NinebotProtocol.isCtlLock(plain);
+        if(!allowed){listener.onLog("BLOCK TX cmd=0x"+String.format(Locale.ROOT,"%02X",cmd));return false;}
+        try{return queueEncrypted(crypto.encrypt(plain),onSent);}catch(Exception e){listener.onTransportError("Crypto TX: "+e.getMessage());return false;}
     }
-    private synchronized boolean queueEncrypted(byte[] data){if(!nusReady||gatt==null||rx==null)return false;txQueue.add(Arrays.copyOf(data,data.length));drainQueue();return true;}
+
+    private synchronized boolean queueEncrypted(byte[] data,Runnable done){
+        if(!nusReady||gatt==null||rx==null)return false;txQueue.add(new LogicalTx(Arrays.copyOf(data,data.length),done));drainQueue();return true;
+    }
+
     @SuppressLint("MissingPermission") private synchronized void drainQueue(){
-        if(txBusy||txQueue.isEmpty()||gatt==null||rx==null)return;byte[] data=txQueue.poll();txBusy=true;boolean ok;
-        if(Build.VERSION.SDK_INT>=33)ok=gatt.writeCharacteristic(rx,data,BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)==android.bluetooth.BluetoothStatusCodes.SUCCESS;
-        else{rx.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);rx.setValue(data);ok=gatt.writeCharacteristic(rx);}
-        if(!ok){txBusy=false;listener.onLog("BLE write konnte nicht gestartet werden");main.postDelayed(this::drainQueue,80);}
+        if(gatt==null||rx==null||!nusReady)return;
+        if(currentTx==null){currentTx=txQueue.poll();if(currentTx==null)return;}
+        if(currentTx.pendingDefault)return;
+        if(currentTx.offset>=currentTx.data.length){Runnable done=currentTx.done;currentTx=null;if(done!=null)main.post(done);main.post(this::drainQueue);return;}
+
+        int n=Math.min(maxAtt,currentTx.data.length-currentTx.offset);byte[] part=Arrays.copyOfRange(currentTx.data,currentTx.offset,currentTx.offset+n);
+        boolean fragmented=currentTx.data.length>maxAtt;
+        boolean useNoResp=fragmented&&noResponseSupported;
+        boolean ok;
+        if(Build.VERSION.SDK_INT>=33){
+            int wt=useNoResp?BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE:BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+            ok=gatt.writeCharacteristic(rx,part,wt)==0;
+        }else{
+            rx.setWriteType(useNoResp?BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE:BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);rx.setValue(part);ok=gatt.writeCharacteristic(rx);
+        }
+        if(!ok){
+            if(++currentTx.startRetries>40){String m="BLE write busy/failed";clearTx();listener.onTransportError(m);return;}
+            main.postDelayed(this::drainQueue,10);return;
+        }
+        currentTx.startRetries=0;
+        if(useNoResp){
+            currentTx.offset+=n;
+            main.postDelayed(noRespDrain,7);
+        }else{
+            currentTx.pendingDefault=true;currentTx.pendingLen=n;
+        }
     }
-    private void startHandshake(){ready=false;listener.onReady(false);hsStage=1;hsTries=0;listener.onConnection(true,"Melde am Dashboard an (NinebotCrypto)");sendHandshake(NinebotProtocol.init());main.removeCallbacks(handshakeRetry);main.postDelayed(handshakeRetry,3000);}
-    private void sendHandshake(byte[] plain){if(crypto==null)return;try{queueEncrypted(crypto.encrypt(plain));listener.onLog("Handshake TX cmd=0x"+String.format("%02X",plain[5]&255));}catch(Exception e){listener.onLog("Handshake TX Fehler: "+e.getMessage());}}
+
+    private void startHandshake(){
+        ready=false;listener.onReady(false);hsStage=1;hsTries=0;listener.onConnection(true,"Melde am Dashboard an (NinebotCrypto)");sendHandshake(NinebotProtocol.init());main.removeCallbacks(handshakeRetry);main.postDelayed(handshakeRetry,3000);
+    }
+    private void sendHandshake(byte[] plain){
+        if(crypto==null)return;try{queueEncrypted(crypto.encrypt(plain),null);listener.onLog("Handshake TX 0x"+String.format(Locale.ROOT,"%02X",plain[5]&255));}catch(Exception e){listener.onTransportError("Handshake TX: "+e.getMessage());}
+    }
     private final Runnable handshakeRetry=new Runnable(){@Override public void run(){
         if(ready||!nusReady)return;hsTries++;if(hsTries>35){listener.onConnection(true,"NinebotCrypto Anmeldung fehlgeschlagen; neu verbinden");return;}
         if(hsStage==1){listener.onConnection(true,"Keine 5B-Antwort; neu verbinden empfohlen");return;}
-        if(hsStage==2){sendHandshake(NinebotProtocol.setKey());main.postDelayed(this,900);}
-        else if(hsStage==3&&pairSerial!=null){sendHandshake(NinebotProtocol.pair(pairSerial));main.postDelayed(this,700);}
+        if(hsStage==2){sendHandshake(NinebotProtocol.setKey());main.postDelayed(this,900);}else if(hsStage==3&&pairSerial!=null){sendHandshake(NinebotProtocol.pair(pairSerial));main.postDelayed(this,700);}
     }};
+
     private void handlePlain(byte[] plain){
         NinebotProtocol.Frame f;try{f=NinebotProtocol.decode(plain);}catch(Exception e){listener.onLog("Plain frame ungültig");return;}
         if(f.address==NinebotProtocol.BLE&&f.dst==NinebotProtocol.PHONE&&f.type==0x5B&&f.payload.length>=30){
@@ -74,24 +144,64 @@ final class BleUartClient {
         }
         if(f.address==NinebotProtocol.BLE&&f.dst==NinebotProtocol.PHONE&&f.type==0x5C){if(f.command==1&&pairSerial!=null){hsStage=3;hsTries=0;main.removeCallbacks(handshakeRetry);sendHandshake(NinebotProtocol.pair(pairSerial));main.postDelayed(handshakeRetry,700);}return;}
         if(f.address==NinebotProtocol.BLE&&f.dst==NinebotProtocol.PHONE&&f.type==0x5D&&f.command==1){main.removeCallbacks(handshakeRetry);hsStage=4;ready=true;listener.onReady(true);listener.onConnection(true,"NinebotCrypto/MIC bestätigt • "+cryptoName);return;}
-        if(ready)listener.onBytes(plain);
+        if(ready)listener.onFrame(f);
     }
-    private void handleIncoming(byte[] chunk){for(byte[] enc:encParser.push(chunk)){try{handlePlain(crypto.decryptVerified(enc));}catch(SecurityException e){badMic++;listener.onLog("RX verworfen: "+e.getMessage()+" (#"+badMic+")");}catch(Exception e){listener.onLog("RX Crypto Fehler: "+e.getMessage());}}}
+    private void handleIncoming(byte[] chunk){
+        for(byte[] enc:encParser.push(chunk)){try{handlePlain(crypto.decryptVerified(enc));}catch(SecurityException e){badMic++;listener.onLog("RX verworfen: "+e.getMessage()+" (#"+badMic+")");}catch(Exception e){listener.onLog("RX Crypto: "+e.getMessage());}}
+    }
+
+    @SuppressLint("MissingPermission") private void ensureDiscover(BluetoothGatt g){
+        if(g!=gatt||servicesStarted)return;servicesStarted=true;if(!g.discoverServices()){servicesStarted=false;listener.onTransportError("Service discovery konnte nicht gestartet werden");}
+    }
     @SuppressLint("MissingPermission") private String safeName(BluetoothDevice d){try{String n=d.getName();return(n==null||n.isEmpty())?d.getAddress():n+" ("+d.getAddress()+")";}catch(SecurityException e){return"BLE Gerät";}}
 
-    private final ScanCallback scanCallback=new ScanCallback(){@Override public void onScanResult(int t,ScanResult r){BluetoothDevice d=r.getDevice();String key=d.getAddress();if(seen.containsKey(key))return;boolean interesting=false;String name=null;try{name=d.getName();}catch(SecurityException ignored){}if(name!=null){String low=name.toLowerCase();interesting=low.contains("miscooter")||low.contains("ninebot")||low.contains("scooter");}if(r.getScanRecord()!=null&&r.getScanRecord().getServiceUuids()!=null)for(ParcelUuid u:r.getScanRecord().getServiceUuids())if(NUS_SERVICE.equals(u.getUuid())){interesting=true;break;}if(interesting){seen.put(key,d);listener.onDevice(d,r.getRssi());}}@Override public void onScanFailed(int e){listener.onLog("BLE Scanfehler: "+e);}};
+    private final ScanCallback scanCallback=new ScanCallback(){
+        @Override public void onScanResult(int t,ScanResult r){BluetoothDevice d=r.getDevice();String key=d.getAddress();if(seen.containsKey(key))return;boolean interesting=false;String name=null;try{name=d.getName();}catch(SecurityException ignored){}if(name!=null){String low=name.toLowerCase(Locale.ROOT);interesting=low.contains("miscooter")||low.contains("ninebot")||low.contains("scooter");}if(r.getScanRecord()!=null&&r.getScanRecord().getServiceUuids()!=null)for(ParcelUuid u:r.getScanRecord().getServiceUuids())if(NUS_SERVICE.equals(u.getUuid())){interesting=true;break;}if(interesting){seen.put(key,d);listener.onDevice(d,r.getRssi());}}
+        @Override public void onScanFailed(int e){listener.onLog("BLE Scanfehler: "+e);}
+    };
+
     private final BluetoothGattCallback callback=new BluetoothGattCallback(){
-        @SuppressLint("MissingPermission") @Override public void onConnectionStateChange(BluetoothGatt g,int status,int state){if(state==BluetoothProfile.STATE_CONNECTED){listener.onConnection(true,"BLE verbunden; suche UART-Service");try{g.requestMtu(247);}catch(Exception ignored){}g.discoverServices();}else if(state==BluetoothProfile.STATE_DISCONNECTED){ready=false;nusReady=false;main.removeCallbacks(handshakeRetry);listener.onReady(false);listener.onConnection(false,"Getrennt");try{g.close();}catch(Exception ignored){}if(g==gatt)gatt=null;}}
-        @SuppressLint("MissingPermission") @Override public void onServicesDiscovered(BluetoothGatt g,int status){if(status!=BluetoothGatt.GATT_SUCCESS){listener.onLog("Service discovery fehlgeschlagen: "+status);return;}BluetoothGattService s=g.getService(NUS_SERVICE);if(s==null){listener.onLog("Nordic UART Service nicht gefunden");return;}rx=s.getCharacteristic(NUS_RX);tx=s.getCharacteristic(NUS_TX);if(rx==null||tx==null){listener.onLog("NUS RX/TX fehlt");return;}g.setCharacteristicNotification(tx,true);BluetoothGattDescriptor d=tx.getDescriptor(CCCD);if(d==null){listener.onLog("CCCD fehlt");return;}if(Build.VERSION.SDK_INT>=33)g.writeDescriptor(d,BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);else{d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);g.writeDescriptor(d);}}
+        @SuppressLint("MissingPermission") @Override public void onConnectionStateChange(BluetoothGatt g,int status,int state){
+            if(state==BluetoothProfile.STATE_CONNECTED){
+                connected=true;listener.onConnection(true,"BLE verbunden; Fast-Link wird ausgehandelt");
+                try{g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);}catch(Exception ignored){}
+                if(Build.VERSION.SDK_INT>=26)try{g.setPreferredPhy(BluetoothDevice.PHY_LE_2M_MASK|BluetoothDevice.PHY_LE_1M_MASK,BluetoothDevice.PHY_LE_2M_MASK|BluetoothDevice.PHY_LE_1M_MASK,BluetoothDevice.PHY_OPTION_NO_PREFERRED);}catch(Exception ignored){}
+                boolean mtuStarted=false;try{mtuStarted=g.requestMtu(247);}catch(Exception ignored){}
+                if(!mtuStarted)main.post(()->ensureDiscover(g));else main.postDelayed(()->ensureDiscover(g),900);
+            }else if(state==BluetoothProfile.STATE_DISCONNECTED){
+                connected=false;ready=false;nusReady=false;main.removeCallbacks(handshakeRetry);main.removeCallbacks(noRespDrain);clearTx();listener.onReady(false);listener.onConnection(false,"Getrennt"+(status==0?"":" (status="+status+")"));try{g.close();}catch(Exception ignored){}if(g==gatt)gatt=null;
+            }
+        }
+        @SuppressLint("MissingPermission") @Override public void onMtuChanged(BluetoothGatt g,int newMtu,int status){
+            if(status==BluetoothGatt.GATT_SUCCESS&&newMtu>=23){mtu=newMtu;maxAtt=Math.max(20,newMtu-3);}else{mtu=23;maxAtt=20;}
+            listener.onLog("ATT MTU "+mtu+" · Nutzlast "+maxAtt+" B");ensureDiscover(g);
+        }
+        @Override public void onPhyUpdate(BluetoothGatt g,int txPhy,int rxPhy,int status){if(status==BluetoothGatt.GATT_SUCCESS)listener.onLog("BLE PHY TX="+txPhy+" RX="+rxPhy);}
+        @SuppressLint("MissingPermission") @Override public void onServicesDiscovered(BluetoothGatt g,int status){
+            if(status!=BluetoothGatt.GATT_SUCCESS){listener.onTransportError("Service discovery fehlgeschlagen: "+status);return;}BluetoothGattService s=g.getService(NUS_SERVICE);if(s==null){listener.onTransportError("Nordic UART Service nicht gefunden");return;}rx=s.getCharacteristic(NUS_RX);tx=s.getCharacteristic(NUS_TX);if(rx==null||tx==null){listener.onTransportError("NUS RX/TX fehlt");return;}
+            noResponseSupported=(rx.getProperties()&BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)!=0;
+            listener.onTransport(maxAtt>=141?"FAST · 1 GATT write / IAP-Block":(noResponseSupported?"FAST-FALLBACK · fragmentiert ohne ATT-Antwort":"SAFE-FALLBACK · fragmentiert mit ATT-Antwort"),mtu,noResponseSupported);
+            g.setCharacteristicNotification(tx,true);BluetoothGattDescriptor d=tx.getDescriptor(CCCD);if(d==null){listener.onTransportError("CCCD fehlt");return;}
+            if(Build.VERSION.SDK_INT>=33)g.writeDescriptor(d,BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);else{d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);g.writeDescriptor(d);}
+        }
         @Override public void onDescriptorWrite(BluetoothGatt g,BluetoothGattDescriptor d,int status){if(CCCD.equals(d.getUuid())&&status==BluetoothGatt.GATT_SUCCESS){nusReady=true;startHandshake();}}
-        @Override public void onCharacteristicWrite(BluetoothGatt g,BluetoothGattCharacteristic c,int status){synchronized(BleUartClient.this){txBusy=false;if(status!=BluetoothGatt.GATT_SUCCESS)listener.onLog("BLE write status="+status);drainQueue();}}
+        @Override public void onCharacteristicWrite(BluetoothGatt g,BluetoothGattCharacteristic c,int status){
+            synchronized(BleUartClient.this){
+                if(currentTx==null||!currentTx.pendingDefault)return;currentTx.pendingDefault=false;
+                if(status!=BluetoothGatt.GATT_SUCCESS){String m="BLE write status="+status;clearTx();listener.onTransportError(m);return;}
+                currentTx.offset+=currentTx.pendingLen;currentTx.pendingLen=0;drainQueue();
+            }
+        }
         @Override public void onCharacteristicChanged(BluetoothGatt g,BluetoothGattCharacteristic c){if(NUS_TX.equals(c.getUuid())){byte[] v=c.getValue();if(v!=null)handleIncoming(v.clone());}}
         @Override public void onCharacteristicChanged(BluetoothGatt g,BluetoothGattCharacteristic c,byte[] v){if(NUS_TX.equals(c.getUuid())&&v!=null)handleIncoming(v.clone());}
     };
-    private static final class EncStreamParser{
+
+    private static final class EncStreamParser {
         private final ByteArrayOutputStream b=new ByteArrayOutputStream();void reset(){b.reset();}
-        synchronized List<byte[]> push(byte[] c){try{b.write(c);}catch(Exception ignored){}byte[] d=b.toByteArray();List<byte[]> out=new ArrayList<>();int p=0;
+        synchronized List<byte[]> push(byte[] c){
+            try{b.write(c);}catch(Exception ignored){}byte[] d=b.toByteArray();List<byte[]> out=new ArrayList<>();int p=0;
             while(p+3<=d.length){if((d[p]&255)!=0x5A||(d[p+1]&255)!=0xA5){p++;continue;}int total=(d[p+2]&255)+13;if(total<13||total>280){p++;continue;}if(p+total>d.length)break;out.add(Arrays.copyOfRange(d,p,p+total));p+=total;}
-            b.reset();if(p<d.length)b.write(d,p,d.length-p);return out;}
+            b.reset();if(p<d.length)b.write(d,p,d.length-p);return out;
+        }
     }
 }
