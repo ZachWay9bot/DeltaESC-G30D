@@ -11,6 +11,7 @@ public final class IapPlan {
     public static final int BLOCK=128;
     public static final String HALL_HASH="cf10b36f96752b109e4117a678094315a2edf4750407c2a14568c4f27eb70985";
     public static final String PURE_HASH="4d269cc083ece9eaacd1909455fd51e1d84b84d5db746dca69b7c153b4d3aa68";
+    public static final String STARDELTA_HASH="1ca3667d36e14144c0731f27e3d7ff00bbb831c9e6a3983b64a9995a2db756cc";
 
     private IapPlan() {}
 
@@ -36,7 +37,7 @@ public final class IapPlan {
         public State(byte[] image,String expected)throws Exception{
             if(image==null||image.length<=0||(image.length&7)!=0)throw new IllegalArgumentException("Firmware-Länge muss >0 und 8-Byte-ausgerichtet sein");
             if(image.length+BLOCK>MAX||((image.length+BLOCK+1023)/1024)*1024>MAX)throw new IllegalArgumentException("OTA layout");
-            if(!expected.equals(HALL_HASH)&&!expected.equals(PURE_HASH))throw new SecurityException("Unknown image hash");
+            if(!expected.equals(HALL_HASH)&&!expected.equals(PURE_HASH)&&!expected.equals(STARDELTA_HASH))throw new SecurityException("Unknown image hash");
             if(!sha256(image).equals(expected))throw new SecurityException("SHA256 mismatch");
             this.image=image.clone();this.crc=complementSum(image);
         }
