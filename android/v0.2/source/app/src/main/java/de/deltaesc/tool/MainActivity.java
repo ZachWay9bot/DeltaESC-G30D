@@ -11,7 +11,7 @@ import java.util.Locale;
 public final class MainActivity extends Activity implements BleUartClient.Listener,IapController.Listener {
     private static final int REQ_PERMS=1001;
     private BleUartClient ble;private IapController iap;
-    private LinearLayout devices;private TextView conn,transport,status,detail;private Button scan,hall,sensorless,cancel;private ProgressBar progress;
+    private LinearLayout devices;private TextView conn,transport,status,detail;private Button scan,hall,sensorless,stardelta,cancel;private ProgressBar progress;
     private boolean wasConnected;
 
     @Override public void onCreate(Bundle b){
@@ -21,13 +21,14 @@ public final class MainActivity extends Activity implements BleUartClient.Listen
     private TextView text(String s,int sp,int color){TextView v=new TextView(this);v.setText(s);v.setTextSize(sp);v.setTextColor(color);v.setPadding(0,6,0,6);return v;}
     private void buildUi(){
         ScrollView sv=new ScrollView(this);LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);int pad=(int)(18*getResources().getDisplayMetrics().density);root.setPadding(pad,pad,pad,pad);root.setBackgroundColor(Color.rgb(17,22,30));sv.addView(root);
-        root.addView(text("SHUD4 Dual Flash",28,Color.WHITE));root.addView(text("HALL = originale SHUD1 (4)  •  SENSORLESS = G30SL PURE\nFAST-IAP: 128 B pro nativer ACK, MTU/PHY automatisch.",15,0xffcbd5e1));
+        root.addView(text("SHUD4 Triple Flash",28,Color.WHITE));root.addView(text("HALL = originale SHUD1 (4)  •  SENSORLESS = G30SL PURE\nSTAR/DELTA = SHUD1 (4) PB9 30/28  •  FAST-IAP automatisch.",15,0xffcbd5e1));
         conn=text("Nicht verbunden",16,0xfff8fafc);root.addView(conn);transport=text("Transport: –",14,0xff94a3b8);root.addView(transport);
         scan=new Button(this);scan.setText("SCOOTER SUCHEN");root.addView(scan);scan.setOnClickListener(v->{devices.removeAllViews();ble.startScan();});
         devices=new LinearLayout(this);devices.setOrientation(LinearLayout.VERTICAL);root.addView(devices);
         TextView sep=text("Firmware",18,Color.WHITE);sep.setPadding(0,18,0,8);root.addView(sep);
         hall=new Button(this);hall.setText("FLASH HALL · SHUD1 (4)");root.addView(hall);hall.setEnabled(false);hall.setOnClickListener(v->confirmFlash("HALL",IapPlan.HALL_HASH,"Original SHUD1 (4) Hall"));
         sensorless=new Button(this);sensorless.setText("FLASH SENSORLESS · G30SL PURE");root.addView(sensorless);sensorless.setEnabled(false);sensorless.setOnClickListener(v->confirmFlash("SENSORLESS",IapPlan.PURE_HASH,"G30SL PURE Sensorless-only"));
+        stardelta=new Button(this);stardelta.setText("FLASH STAR/DELTA · PB9 30/28");root.addView(stardelta);stardelta.setEnabled(false);stardelta.setOnClickListener(v->confirmFlash("STARDELTA",IapPlan.STARDELTA_HASH,"SHUD1 (4) PB9 STAR/DELTA 30/28"));
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);progress.setProgress(0);root.addView(progress,new LinearLayout.LayoutParams(-1,(int)(24*getResources().getDisplayMetrics().density)));
         detail=text("0 %",14,0xffcbd5e1);root.addView(detail);status=text("Bereit.",15,0xffe2e8f0);root.addView(status);
         cancel=new Button(this);cancel.setText("FLASH ABBRECHEN");cancel.setEnabled(false);root.addView(cancel);cancel.setOnClickListener(v->iap.cancel());
@@ -50,12 +51,12 @@ public final class MainActivity extends Activity implements BleUartClient.Listen
     private void startFlash(String asset,String hash,String label){
         try{byte[] img=asset(asset);setBusy(true);status.setText(label+" wird vorbereitet …");iap.start(label,img,hash);}catch(Exception e){setBusy(false);status.setText("ABBRUCH: "+e.getMessage());}
     }
-    private void setBusy(boolean b){scan.setEnabled(!b);hall.setEnabled(!b&&ble.isReady());sensorless.setEnabled(!b&&ble.isReady());cancel.setEnabled(b);}
+    private void setBusy(boolean b){scan.setEnabled(!b);hall.setEnabled(!b&&ble.isReady());sensorless.setEnabled(!b&&ble.isReady());stardelta.setEnabled(!b&&ble.isReady());cancel.setEnabled(b);}
 
     @Override public void onLog(String s){runOnUiThread(()->status.setText(s));}
     @Override public void onDevice(BluetoothDevice d,int rssi){runOnUiThread(()->{Button b=new Button(this);String name="Ninebot";try{if(d.getName()!=null)name=d.getName();}catch(SecurityException ignored){}b.setText(name+"  ·  "+rssi+" dBm");b.setOnClickListener(v->{devices.removeAllViews();ble.connect(d);});devices.addView(b);});}
     @Override public void onConnection(boolean connected,String label){runOnUiThread(()->{conn.setText(label);boolean dropped=wasConnected&&!connected&&label.startsWith("Getrennt");if(connected)wasConnected=true;else if(label.startsWith("Getrennt"))wasConnected=false;if(dropped)iap.onDisconnected();});}
-    @Override public void onReady(boolean ready){runOnUiThread(()->{hall.setEnabled(ready&&!iap.isActive());sensorless.setEnabled(ready&&!iap.isActive());if(ready)iap.onReady();});}
+    @Override public void onReady(boolean ready){runOnUiThread(()->{hall.setEnabled(ready&&!iap.isActive());sensorless.setEnabled(ready&&!iap.isActive());stardelta.setEnabled(ready&&!iap.isActive());if(ready)iap.onReady();});}
     @Override public void onFrame(NinebotProtocol.Frame f){runOnUiThread(()->iap.onFrame(f));}
     @Override public void onTransport(String label,int mtu,boolean noResp){runOnUiThread(()->transport.setText("Transport: "+label+" · MTU "+mtu));}
     @Override public void onTransportError(String m){runOnUiThread(()->{status.setText("BLE: "+m);iap.onTransportError(m);});}
