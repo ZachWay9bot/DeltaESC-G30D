@@ -1,56 +1,69 @@
 package de.deltaesc.tool;
 
-import android.app.Activity;
+import android.app.*;
 import android.bluetooth.BluetoothDevice;
-import android.content.Intent;
 import android.graphics.Color;
 import android.os.*;
-import android.provider.Settings;
-import android.view.*;
 import android.widget.*;
-import java.text.SimpleDateFormat;
-import java.util.*;
+import java.io.*;
+import java.util.Locale;
 
-public class MainActivity extends Activity implements BleUartClient.Listener {
-    private static final int REQ_PERMS=100;
-    private final Handler handler=new Handler(Looper.getMainLooper());
-    private final SimpleDateFormat timeFmt=new SimpleDateFormat("HH:mm:ss.SSS",Locale.GERMANY);
-    private BleUartClient ble; private LinearLayout devicesBox; private TextView connectionText,statusText,logText;
+public final class MainActivity extends Activity implements BleUartClient.Listener,IapController.Listener {
+    private static final int REQ_PERMS=1001;
+    private BleUartClient ble;private IapController iap;
+    private LinearLayout devices;private TextView conn,transport,status,detail;private Button scan,hall,sensorless,cancel;private ProgressBar progress;
+    private boolean wasConnected;
 
-    @Override protected void onCreate(Bundle b){super.onCreate(b);ble=new BleUartClient(this,this);setContentView(buildUi());ensurePermissions();}
-    @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);if(ble!=null)ble.disconnect();super.onDestroy();}
-
-    private View buildUi(){
-        ScrollView sc=new ScrollView(this);LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(14),dp(14),dp(14),dp(30));root.setBackgroundColor(Color.rgb(16,18,22));sc.addView(root);
-        root.addView(text("DeltaESC Preflight",28,true));
-        TextView sub=text("G30D • NinebotCrypto/MIC • v0.2 • READ-ONLY",13,true);sub.setTextColor(Color.rgb(255,130,120));root.addView(sub);
-        root.addView(section("VERBINDUNG"));connectionText=text("Nicht verbunden",16,true);root.addView(connectionText);
-        LinearLayout row=row();row.addView(button("BLE scannen",v->startScan()));row.addView(button("Trennen",v->ble.disconnect()));root.addView(row);
-        devicesBox=new LinearLayout(this);devicesBox.setOrientation(LinearLayout.VERTICAL);root.addView(devicesBox);
-        root.addView(section("SICHERER LESETEST"));
-        TextView note=text("Diese APK sendet keine ESC-Schreibbefehle. Erwartung auf Stock: FW 0x0420, D0 ohne DESC/0x0603. Nach DeltaESC SAFE: D0 muss exakt DESC + 0x0603 liefern.",13,false);note.setTextColor(Color.LTGRAY);root.addView(note);
-        LinearLayout rr=row();rr.addView(button("Stock FW 0x1A",v->sendRead(0x1A,2,"READ stock FW")));rr.addView(button("Delta-ID D0",v->sendRead(0xD0,16,"READ Delta-ID")));root.addView(rr);
-        statusText=mono("Noch keine Daten.");root.addView(statusText);
-        root.addView(section("BUS LOG"));logText=mono("");logText.setTextIsSelectable(true);root.addView(logText);
-        return sc;
+    @Override public void onCreate(Bundle b){
+        super.onCreate(b);ble=new BleUartClient(this,this);iap=new IapController(ble,this);buildUi();ensurePermissions();
     }
-    private void ensurePermissions(){if(!ble.bluetoothAvailable()){connectionText.setText("Bluetooth LE nicht verfügbar");return;}if(!ble.permissionsGranted())requestPermissions(BleUartClient.runtimePermissions(),REQ_PERMS);if(!ble.bluetoothEnabled()){connectionText.setText("Bluetooth ist aus");startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));}}
-    private void startScan(){ensurePermissions();if(!ble.permissionsGranted()||!ble.bluetoothEnabled())return;devicesBox.removeAllViews();ble.startScan();connectionText.setText("Suche NBScooter/MIScooter/Ninebot/NUS …");}
-    private void sendRead(int reg,int n,String tag){if(!ble.isReady()){toast("NinebotCrypto noch nicht angemeldet");return;}byte[] p=NinebotProtocol.read(reg,n);if(ble.write(p))appendLog("TX "+tag+"  "+Hex.of(p));}
 
-    @Override public void onReady(boolean ready){runOnUiThread(()->{if(ready){appendLog("NinebotCrypto/MIC bereit. Automatischer READ-ONLY Preflight.");handler.postDelayed(()->sendRead(0x1A,2,"READ stock FW"),250);handler.postDelayed(()->sendRead(0xD0,16,"READ Delta-ID"),650);}});}
-    @Override public void onBytes(byte[] data){runOnUiThread(()->{appendLog("RX "+Hex.of(data));try{NinebotProtocol.Frame f=NinebotProtocol.decode(data);if(f.command==0x1A&&f.payload.length>=2){int v=DeltaEscProtocol.u16(f.payload,0);statusText.setText(String.format(Locale.US,"ESC FW raw: 0x%04X\n",v)+statusText.getText());}else if(f.command==0xD0){if(DeltaEscProtocol.isDeltaEscIdentity(f)){statusText.setText("DELTAESC QUALIFIZIERT: DESC + build 0x0603\n"+DeltaEscProtocol.describe(f));connectionText.setText("DeltaESC v0.6.3 eindeutig erkannt");}else{statusText.setText("STOCK/ANDERE FW: D0 ist NICHT DESC/0x0603\nD0: "+Hex.of(f.payload));connectionText.setText("Stock/andere Firmware • Writes bleiben hardwareseitig gesperrt");}}}catch(Exception e){appendLog("Decode Fehler: "+e.getMessage());}});}
-    @Override public void onLog(String s){runOnUiThread(()->appendLog("BLE "+s));}
-    @Override public void onConnection(boolean c,String label){runOnUiThread(()->connectionText.setText(label));}
-    @Override public void onDevice(BluetoothDevice d,int rssi){runOnUiThread(()->{String n;try{n=d.getName();}catch(SecurityException e){n=null;}if(n==null)n="Unbenannt";Button b=button(n+"   "+rssi+" dBm\n"+d.getAddress(),v->ble.connect(d));devicesBox.addView(b,full());});}
+    private TextView text(String s,int sp,int color){TextView v=new TextView(this);v.setText(s);v.setTextSize(sp);v.setTextColor(color);v.setPadding(0,6,0,6);return v;}
+    private void buildUi(){
+        ScrollView sv=new ScrollView(this);LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);int pad=(int)(18*getResources().getDisplayMetrics().density);root.setPadding(pad,pad,pad,pad);root.setBackgroundColor(Color.rgb(17,22,30));sv.addView(root);
+        root.addView(text("SHUD4 Dual Flash",28,Color.WHITE));root.addView(text("HALL = originale SHUD1 (4)  •  SENSORLESS = G30SL PURE\nFAST-IAP: 128 B pro nativer ACK, MTU/PHY automatisch.",15,0xffcbd5e1));
+        conn=text("Nicht verbunden",16,0xfff8fafc);root.addView(conn);transport=text("Transport: –",14,0xff94a3b8);root.addView(transport);
+        scan=new Button(this);scan.setText("SCOOTER SUCHEN");root.addView(scan);scan.setOnClickListener(v->{devices.removeAllViews();ble.startScan();});
+        devices=new LinearLayout(this);devices.setOrientation(LinearLayout.VERTICAL);root.addView(devices);
+        TextView sep=text("Firmware",18,Color.WHITE);sep.setPadding(0,18,0,8);root.addView(sep);
+        hall=new Button(this);hall.setText("FLASH HALL · SHUD1 (4)");root.addView(hall);hall.setEnabled(false);hall.setOnClickListener(v->confirmFlash("HALL",IapPlan.HALL_HASH,"Original SHUD1 (4) Hall"));
+        sensorless=new Button(this);sensorless.setText("FLASH SENSORLESS · G30SL PURE");root.addView(sensorless);sensorless.setEnabled(false);sensorless.setOnClickListener(v->confirmFlash("SENSORLESS",IapPlan.PURE_HASH,"G30SL PURE Sensorless-only"));
+        progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);progress.setProgress(0);root.addView(progress,new LinearLayout.LayoutParams(-1,(int)(24*getResources().getDisplayMetrics().density)));
+        detail=text("0 %",14,0xffcbd5e1);root.addView(detail);status=text("Bereit.",15,0xffe2e8f0);root.addView(status);
+        cancel=new Button(this);cancel.setText("FLASH ABBRECHEN");cancel.setEnabled(false);root.addView(cancel);cancel.setOnClickListener(v->iap.cancel());
+        root.addView(text("Wichtig: Rad frei, Gas/Bremse loslassen. Während FLASH nicht ausschalten. Nach RESET verbindet sich die App erneut und akzeptiert den Vorgang erst nach erfolgreicher NinebotCrypto-Anmeldung als beendet.",13,0xfffbbf24));
+        setContentView(sv);
+    }
 
-    private void appendLog(String s){if(logText==null)return;String old=logText.getText().toString();if(old.length()>20000)old=old.substring(old.length()-15000);logText.setText(old+timeFmt.format(new Date())+"  "+s+"\n");}
-    private TextView section(String s){TextView v=text(s,13,true);v.setTextColor(Color.rgb(255,90,80));v.setPadding(0,dp(20),0,dp(6));return v;}
-    private TextView text(String s,int sp,boolean bold){TextView v=new TextView(this);v.setText(s);v.setTextSize(sp);v.setTextColor(Color.WHITE);if(bold)v.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);return v;}
-    private TextView mono(String s){TextView v=text(s,13,false);v.setTypeface(android.graphics.Typeface.MONOSPACE);v.setPadding(dp(8),dp(8),dp(8),dp(8));v.setBackgroundColor(Color.rgb(26,29,34));return v;}
-    private Button button(String label,View.OnClickListener l){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setOnClickListener(l);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f);p.setMargins(dp(2),dp(3),dp(2),dp(3));b.setLayoutParams(p);return b;}
-    private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
-    private LinearLayout.LayoutParams full(){return new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT);}
-    private int dp(int x){return Math.round(x*getResources().getDisplayMetrics().density);} private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
-    @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==REQ_PERMS&&ble.permissionsGranted())connectionText.setText("Bereit zum Scannen");}
+    private void ensurePermissions(){
+        if(!ble.bluetoothAvailable()){status.setText("Dieses Gerät hat kein Bluetooth.");return;}
+        if(!ble.permissionsGranted())requestPermissions(BleUartClient.runtimePermissions(),REQ_PERMS);
+    }
+    @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==REQ_PERMS&&!ble.permissionsGranted())status.setText("Bluetooth-Berechtigung fehlt.");}
+
+    private byte[] asset(String name)throws IOException{try(InputStream in=getAssets().open(name+".bin.enc");ByteArrayOutputStream o=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)o.write(b,0,n);return o.toByteArray();}}
+    private void confirmFlash(String asset,String hash,String label){
+        if(iap.isActive()||!ble.isReady())return;
+        new AlertDialog.Builder(this).setTitle(label).setMessage("Der ESC wird jetzt über den nativen DRV126-IAP aktualisiert.\n\n• Rad frei\n• Gas = 0\n• Bremse = 0\n• Versorgung stabil\n• App/Handy nicht beenden\n\nFortfahren?")
+                .setNegativeButton("Abbrechen",null).setPositiveButton("FLASH",(d,w)->startFlash(asset,hash,label)).show();
+    }
+    private void startFlash(String asset,String hash,String label){
+        try{byte[] img=asset(asset);setBusy(true);status.setText(label+" wird vorbereitet …");iap.start(label,img,hash);}catch(Exception e){setBusy(false);status.setText("ABBRUCH: "+e.getMessage());}
+    }
+    private void setBusy(boolean b){scan.setEnabled(!b);hall.setEnabled(!b&&ble.isReady());sensorless.setEnabled(!b&&ble.isReady());cancel.setEnabled(b);}
+
+    @Override public void onLog(String s){runOnUiThread(()->status.setText(s));}
+    @Override public void onDevice(BluetoothDevice d,int rssi){runOnUiThread(()->{Button b=new Button(this);String name="Ninebot";try{if(d.getName()!=null)name=d.getName();}catch(SecurityException ignored){}b.setText(name+"  ·  "+rssi+" dBm");b.setOnClickListener(v->{devices.removeAllViews();ble.connect(d);});devices.addView(b);});}
+    @Override public void onConnection(boolean connected,String label){runOnUiThread(()->{conn.setText(label);boolean dropped=wasConnected&&!connected&&label.startsWith("Getrennt");if(connected)wasConnected=true;else if(label.startsWith("Getrennt"))wasConnected=false;if(dropped)iap.onDisconnected();});}
+    @Override public void onReady(boolean ready){runOnUiThread(()->{hall.setEnabled(ready&&!iap.isActive());sensorless.setEnabled(ready&&!iap.isActive());if(ready)iap.onReady();});}
+    @Override public void onFrame(NinebotProtocol.Frame f){runOnUiThread(()->iap.onFrame(f));}
+    @Override public void onTransport(String label,int mtu,boolean noResp){runOnUiThread(()->transport.setText("Transport: "+label+" · MTU "+mtu));}
+    @Override public void onTransportError(String m){runOnUiThread(()->{status.setText("BLE: "+m);iap.onTransportError(m);});}
+
+    @Override public void onIapStatus(String s){runOnUiThread(()->status.setText(s));}
+    @Override public void onIapProgress(int p,String d){runOnUiThread(()->{progress.setProgress(p);detail.setText(p+" % · "+d);});}
+    @Override public void onIapDone(String name,long ms){runOnUiThread(()->{setBusy(false);status.setText(name+" fertig · Neustart/Anmeldung bestätigt");detail.setText(String.format(Locale.ROOT,"100 %% · %.1f s",ms/1000.0));new AlertDialog.Builder(this).setTitle("FLASH FERTIG").setMessage(name+" wurde übertragen. Der Controller hat neu gestartet und die App konnte sich erneut anmelden.").setPositiveButton("OK",null).show();});}
+    @Override public void onIapError(String m){runOnUiThread(()->{setBusy(false);status.setText("ABBRUCH: "+m);new AlertDialog.Builder(this).setTitle("FLASH ABGEBROCHEN").setMessage(m+"\n\nEs wurde von der App kein weiterer IAP-Schritt ausgeführt.").setPositiveButton("OK",null).show();});}
+
+    @Override protected void onDestroy(){super.onDestroy();if(iap!=null&&iap.isActive())iap.cancel();if(ble!=null)ble.disconnect();}
 }
