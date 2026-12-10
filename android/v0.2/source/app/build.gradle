@@ -8,8 +8,8 @@ android {
         applicationId 'de.shud4.triplelegacy'
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName '1.0-legacy-3fw'
+        versionCode 2
+        versionName '1.1-gatt-fix-3fw'
     }
     buildTypes {
         release {
