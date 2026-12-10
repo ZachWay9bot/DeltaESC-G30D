@@ -10,8 +10,8 @@ android {
         applicationId 'de.shud4.dualflash'
         minSdk 26
         targetSdk 35
-        versionCode 12
-        versionName '1.2-fast-3fw'
+        versionCode 13
+        versionName '1.3-compat-fast-3fw'
     }
 
     buildTypes {
