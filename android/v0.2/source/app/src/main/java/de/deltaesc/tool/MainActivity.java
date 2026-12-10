@@ -18,7 +18,8 @@ public class MainActivity extends Activity implements BleUartClient.Listener,Iap
     private BleUartClient ble; private IapController iap;
     private LinearLayout devicesBox; private TextView connectionText,statusText,logText;
     private Button scanBtn,hallBtn,sensorlessBtn,deltaBtn,cancelBtn; private ProgressBar progress;
-    private boolean wasConnected;
+    private boolean wasConnected, escReadOk;
+    private final Handler ui=new Handler(Looper.getMainLooper());
 
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);ble=new BleUartClient(this,this);iap=new IapController(ble,this);setContentView(buildUi());ensurePermissions();
@@ -29,7 +30,7 @@ public class MainActivity extends Activity implements BleUartClient.Listener,Iap
         ScrollView sc=new ScrollView(this);LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(14),dp(14),dp(14),dp(30));root.setBackgroundColor(Color.rgb(16,18,22));sc.addView(root);
         root.addView(text("SHUD4 Triple Flash LEGACY",27,true));
-        TextView sub=text("Basis: bewährter 14.11.-BLE/NinebotCrypto-Pfad • konservativer IAP",13,true);sub.setTextColor(Color.rgb(130,210,255));root.addView(sub);
+        TextView sub=text("v1.1 GATT FIX · MTU 23 · 20 B Write-with-response · Buslog",13,true);sub.setTextColor(Color.rgb(130,210,255));root.addView(sub);
 
         root.addView(section("VERBINDUNG"));connectionText=text("Nicht verbunden",16,true);root.addView(connectionText);
         LinearLayout row=row();scanBtn=button("BLE scannen",v->startScan());row.addView(scanBtn);row.addView(button("Trennen",v->ble.disconnect()));root.addView(row);
@@ -65,7 +66,7 @@ public class MainActivity extends Activity implements BleUartClient.Listener,Iap
         }
     }
     private void confirm(String asset,String hash,String label){
-        if(!ble.isReady()||iap.isActive())return;
+        if(!ble.isReady()||!escReadOk||iap.isActive())return;
         new AlertDialog.Builder(this).setTitle(label)
             .setMessage("Über den bewährten Legacy-IAP flashen?\n\nRad frei, Gas/Bremse loslassen, Versorgung stabil.")
             .setNegativeButton("Abbrechen",null)
@@ -79,11 +80,21 @@ public class MainActivity extends Activity implements BleUartClient.Listener,Iap
     }
     private void setBusy(boolean b){
         scanBtn.setEnabled(!b);cancelBtn.setEnabled(b);
-        boolean e=!b&&ble.isReady();hallBtn.setEnabled(e);sensorlessBtn.setEnabled(e);deltaBtn.setEnabled(e);
+        boolean e=!b&&ble.isReady()&&escReadOk;hallBtn.setEnabled(e);sensorlessBtn.setEnabled(e);deltaBtn.setEnabled(e);
     }
 
-    @Override public void onReady(boolean ready){runOnUiThread(()->{if(!iap.isActive()){hallBtn.setEnabled(ready);sensorlessBtn.setEnabled(ready);deltaBtn.setEnabled(ready);}if(ready)appendLog("NinebotCrypto/MIC bereit.");});}
-    @Override public void onBytes(byte[] data){runOnUiThread(()->{appendLog("RX "+Hex.of(data));try{iap.onFrame(NinebotProtocol.decode(data));}catch(Exception e){appendLog("Decode: "+e.getMessage());}});}
+    @Override public void onReady(boolean ready){runOnUiThread(()->{
+        escReadOk=false;if(!iap.isActive())setBusy(false);
+        if(ready){appendLog("NinebotCrypto/MIC bereit. READ-ONLY ESC 0x1A folgt.");
+            ui.postDelayed(()->{if(ble.isReady()&&!iap.isActive()){if(ble.write(NinebotProtocol.read(0x1A,2)))appendLog("TX READ ESC 0x1A");else appendLog("READ nicht gestartet");}},250);
+            ui.postDelayed(()->{if(ble.isReady()&&!escReadOk&&!iap.isActive())appendLog("ESC READ timeout; Flash bleibt gesperrt.");},5000);
+        }
+    });}
+    @Override public void onBytes(byte[] data){runOnUiThread(()->{appendLog("RX "+Hex.of(data));try{NinebotProtocol.Frame f=NinebotProtocol.decode(data);
+        if(!iap.isActive()&&ble.isReady()&&f.address==NinebotProtocol.ESC&&f.dst==NinebotProtocol.PHONE&&f.type==NinebotProtocol.READ_ACK&&f.command==0x1A&&f.payload.length>=2){
+            escReadOk=true;setBusy(false);statusText.setText("ESC READ PASS · Firmware "+String.format(Locale.ROOT,"0x%04X",(f.payload[0]&255)|((f.payload[1]&255)<<8)));appendLog("ESC READ PASS");
+        }
+        iap.onFrame(f);}catch(Exception e){appendLog("Decode: "+e.getMessage());}});}
     @Override public void onLog(String s){runOnUiThread(()->appendLog("BLE "+s));}
     @Override public void onConnection(boolean c,String label){runOnUiThread(()->{connectionText.setText(label);boolean dropped=wasConnected&&!c;if(c)wasConnected=true;else wasConnected=false;if(dropped)iap.onDisconnected();});}
     @Override public void onDevice(BluetoothDevice d,int rssi){runOnUiThread(()->{String n;try{n=d.getName();}catch(SecurityException e){n=null;}if(n==null)n="Unbenannt";Button b=button(n+"   "+rssi+" dBm\n"+d.getAddress(),v->ble.connect(d));devicesBox.addView(b,full());});}
