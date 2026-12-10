@@ -26,3 +26,13 @@ jobs:
           name: SHUD4-Triple-LEGACY-placeholder
           path: android/v0.2/source/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHUD4-Triple-LEGACY-source
+          path: |
+            android/v0.2/source/build.gradle
+            android/v0.2/source/settings.gradle
+            android/v0.2/source/app/build.gradle
+            android/v0.2/source/app/proguard-rules.pro
+            android/v0.2/source/app/src/main
+          if-no-files-found: error
