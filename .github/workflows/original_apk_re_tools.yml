@@ -1,0 +1,18 @@
+name: Original APK RE Tools
+on:
+  push:
+    branches:
+      - build/shud4-triple-legacy-20261210
+    paths:
+      - '.github/workflows/original_apk_re_tools.yml'
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Apktool
+        run: curl -fL --retry 2 https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o apktool.jar
+      - run: java -jar apktool.jar --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-apk-re-tools
+          path: apktool.jar
